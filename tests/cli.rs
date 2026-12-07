@@ -133,11 +133,17 @@ fn refused_chargeback_does_not_lock_via_cli() {
 
 #[test]
 fn formats_sub_unit_negative_balance_with_bom_and_quoted_amounts() {
-    let csv = "\u{FEFF}type,client,tx,amount\n\
-               deposit,3,1,\"0.5000\"\n\
-                  \n\
-               withdrawal,3,2,0.5\n\
-               dispute,3,1\n";
+    let csv = concat!(
+        "\u{FEFF}type,client,tx,amount\n",
+        "deposit,3,1,\"0.5000\"\n",
+        "   \t \n",
+        "withdrawal,3,2,0.5\n",
+        "dispute,3,1\n",
+    );
+    assert!(
+        csv.contains("\n   \t \n"),
+        "CLI test fixture must contain a literal whitespace-only row"
+    );
     let output = run_with_temp_csv(csv.as_bytes());
     assert!(
         output.status.success(),

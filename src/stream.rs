@@ -24,6 +24,9 @@ use crate::money::PositiveAmount;
 /// Maximum number of individual decline diagnostics written to `stderr`.
 const MAX_DETAILED_DECLINES: usize = 100;
 
+/// Leading UTF-8 byte order mark stripped across arbitrary read boundaries.
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
 /// Summary counts for a completed batch run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct RunSummary {
@@ -198,12 +201,74 @@ impl ColumnMap {
     }
 }
 
+/// Wraps a [`Read`] stream to strip a leading UTF-8 BOM across short reads.
+///
+/// `csv::Reader` only inspects the first read buffer for a BOM, so a stream
+/// delivering 1 or 2 BOM bytes fails header parsing and one delivering exactly
+/// 3 BOM bytes can look like EOF. Buffering up to 3 bytes upfront avoids both.
+struct BomStrippingReader<R> {
+    inner: R,
+    prefix: [u8; 3],
+    prefix_offset: usize,
+    prefix_len: usize,
+    checked_bom: bool,
+}
+
+impl<R> BomStrippingReader<R> {
+    const fn new(inner: R) -> Self {
+        Self {
+            inner,
+            prefix: [0; 3],
+            prefix_offset: 0,
+            prefix_len: 0,
+            checked_bom: false,
+        }
+    }
+}
+
+impl<R: Read> Read for BomStrippingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        if !self.checked_bom {
+            while self.prefix_len < UTF8_BOM.len() {
+                let Some(slot) = self.prefix.get_mut(self.prefix_len..) else {
+                    break;
+                };
+                match self.inner.read(slot) {
+                    Ok(0) => break,
+                    Ok(bytes_read) => self.prefix_len += bytes_read,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            self.checked_bom = true;
+            if self.prefix_len == UTF8_BOM.len() && self.prefix == UTF8_BOM {
+                self.prefix_len = 0;
+            }
+        }
+
+        if self.prefix_offset < self.prefix_len
+            && let Some(mut remaining) = self.prefix.get(self.prefix_offset..self.prefix_len)
+        {
+            let copied = remaining.read(buf)?;
+            self.prefix_offset += copied;
+            return Ok(copied);
+        }
+
+        self.inner.read(buf)
+    }
+}
+
 /// Streaming CSV-to-[`Command`] decoder using a single reused record buffer.
 ///
-/// Leaves `csv::Reader` trimming disabled and trims borrowed field slices
-/// manually to avoid reallocating a replacement `StringRecord` per row.
+/// Strips a leading UTF-8 BOM across arbitrary chunk boundaries, leaves
+/// `csv::Reader` trimming disabled, and trims borrowed field slices manually
+/// to avoid reallocating a replacement `StringRecord` per row.
 pub struct CommandReader<R> {
-    reader: Reader<R>,
+    reader: Reader<BomStrippingReader<R>>,
     columns: Option<ColumnMap>,
     record: StringRecord,
     line: u64,
@@ -222,7 +287,7 @@ impl<R: Read> CommandReader<R> {
         let mut reader = ReaderBuilder::new()
             .flexible(true)
             .has_headers(true)
-            .from_reader(input);
+            .from_reader(BomStrippingReader::new(input));
 
         let headers = reader
             .headers()
@@ -642,23 +707,31 @@ mod tests {
         let cases = [
             (
                 "amount first with empty reference cells",
-                "\u{FEFF} amount , tx , client , type \r\n\
-                 10.0 , 1 , 1 , deposit \r\n\
-                   \r\n\
-                  , 1 , 1 , dispute \r\n\
-                  , 1 , 1 , resolve \r\n",
+                concat!(
+                    "\u{FEFF} amount , tx , client , type \r\n",
+                    " 10.0 , 1 , 1 , deposit \r\n",
+                    "   \t \r\n",
+                    "  , 1 , 1 , dispute \r\n",
+                    "  , 1 , 1 , resolve \r\n",
+                ),
             ),
             (
                 "amount last with three-column references",
-                "\u{FEFF} client , tx , type , amount \r\n\
-                 1 , 1 , deposit , 10.0 \r\n\
-                   \r\n\
-                 1 , 1 , dispute \r\n\
-                 1 , 1 , resolve \r\n",
+                concat!(
+                    "\u{FEFF} client , tx , type , amount \r\n",
+                    " 1 , 1 , deposit , 10.0 \r\n",
+                    "   \t \r\n",
+                    " 1 , 1 , dispute \r\n",
+                    " 1 , 1 , resolve \r\n",
+                ),
             ),
         ];
 
         for (label, input) in cases {
+            assert!(
+                input.contains("\r\n   \t \r\n"),
+                "test fixture '{label}' must contain a literal whitespace-only row"
+            );
             let mut output = Vec::new();
             let mut diagnostics = Vec::new();
             let summary = super::process(Cursor::new(input), &mut output, &mut diagnostics)
@@ -1136,5 +1209,103 @@ mod tests {
             }
         ));
         assert!(overflow_out.is_empty());
+    }
+
+    struct ChunkedReader<'a> {
+        bytes: &'a [u8],
+        chunk_sizes: &'a [usize],
+        offset: usize,
+        chunk_index: usize,
+    }
+
+    impl<'a> ChunkedReader<'a> {
+        fn new(bytes: &'a [u8], chunk_sizes: &'a [usize]) -> Self {
+            Self {
+                bytes,
+                chunk_sizes,
+                offset: 0,
+                chunk_index: 0,
+            }
+        }
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = &self.bytes[self.offset..];
+            if remaining.is_empty() {
+                return Ok(0);
+            }
+            let max_chunk = self
+                .chunk_sizes
+                .get(self.chunk_index)
+                .copied()
+                .unwrap_or(remaining.len());
+            self.chunk_index += 1;
+            let to_copy = remaining.len().min(buf.len()).min(max_chunk);
+            buf[..to_copy].copy_from_slice(&remaining[..to_copy]);
+            self.offset += to_copy;
+            Ok(to_copy)
+        }
+    }
+
+    #[test]
+    fn strips_utf8_bom_across_short_read_boundaries() {
+        let payload =
+            concat!("\u{FEFF}type,client,tx,amount\n", "deposit,1,1,10.0000\n",).as_bytes();
+
+        for first_chunk in [1_usize, 2, 3] {
+            let mut output = Vec::new();
+            let mut diagnostics = Vec::new();
+            let chunks = [first_chunk];
+            let summary = super::process(
+                ChunkedReader::new(payload, &chunks),
+                &mut output,
+                &mut diagnostics,
+            )
+            .expect("BOM split across short reads must succeed");
+
+            assert_eq!(
+                summary.applied, 1,
+                "first_chunk={first_chunk} must apply the deposit"
+            );
+            assert_eq!(summary.declined, 0);
+            assert!(diagnostics.is_empty());
+            assert_eq!(
+                String::from_utf8(output).expect("report output is valid UTF-8"),
+                "client,available,held,total,locked\n1,10.0000,0.0000,10.0000,false\n",
+                "first_chunk={first_chunk} produced wrong report"
+            );
+        }
+
+        // BOM-only stream split 1 byte at a time yields header-only output.
+        let mut bom_only_out = Vec::new();
+        let mut bom_only_err = Vec::new();
+        let bom_only_summary = super::process(
+            ChunkedReader::new("\u{FEFF}".as_bytes(), &[1, 1, 1]),
+            &mut bom_only_out,
+            &mut bom_only_err,
+        )
+        .expect("BOM-only stream must succeed as empty batch");
+        assert_eq!(bom_only_summary.applied, 0);
+        assert_eq!(
+            String::from_utf8(bom_only_out).expect("report output is valid UTF-8"),
+            "client,available,held,total,locked\n"
+        );
+
+        // Non-BOM input arriving 1 byte at a time replays its prefix cleanly.
+        let non_bom = b"type,client,tx,amount\ndeposit,2,9,3.5\n";
+        let mut non_bom_out = Vec::new();
+        let mut non_bom_err = Vec::new();
+        let non_bom_summary = super::process(
+            ChunkedReader::new(non_bom, &[1, 1, 1, 1]),
+            &mut non_bom_out,
+            &mut non_bom_err,
+        )
+        .expect("non-BOM input delivered 1 byte at a time must succeed");
+        assert_eq!(non_bom_summary.applied, 1);
+        assert_eq!(
+            String::from_utf8(non_bom_out).expect("report output is valid UTF-8"),
+            "client,available,held,total,locked\n2,3.5000,0.0000,3.5000,false\n"
+        );
     }
 }

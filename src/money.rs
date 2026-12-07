@@ -95,74 +95,98 @@ impl PositiveAmount {
     ///
     /// # Errors
     ///
-    /// Returns [`AmountError::InvalidSyntax`] for malformed literals,
-    /// [`AmountError::NonPositive`] for values `<= 0`,
-    /// [`AmountError::ExcessPrecision`] when more than four fractional digits are present,
-    /// and [`AmountError::Overflow`] if the scaled value exceeds `i128::MAX`.
+    /// Fatal errors are checked before decline reasons:
+    /// - [`AmountError::InvalidSyntax`] for malformed decimal literals,
+    /// - [`AmountError::Overflow`] if the scaled value lies outside `i128::MIN..=i128::MAX`,
+    /// - [`AmountError::NonPositive`] for in-range values `<= 0`,
+    /// - [`AmountError::ExcessPrecision`] for in-range positive values with more than four
+    ///   fractional digits.
     pub fn parse(input: &str) -> Result<Self, AmountError> {
-        if input.is_empty() {
-            return Err(AmountError::InvalidSyntax);
-        }
+        let parts = split_decimal_parts(input)?;
 
-        let (is_negative, unsigned) = if let Some(rest) = input.strip_prefix('-') {
-            (true, rest)
-        } else if let Some(rest) = input.strip_prefix('+') {
-            (false, rest)
+        let whole = if parts.whole.is_empty() {
+            0_u128
         } else {
-            (false, input)
+            parts
+                .whole
+                .parse::<u128>()
+                .map_err(|_| AmountError::Overflow)?
         };
+        let scaled_whole = whole
+            .checked_mul(SCALE.unsigned_abs())
+            .ok_or(AmountError::Overflow)?;
 
-        let (whole_str, fractional_str) = match unsigned.split_once('.') {
-            Some((whole, fractional)) => {
-                if fractional.contains('.') {
-                    return Err(AmountError::InvalidSyntax);
-                }
-                (whole, fractional)
-            }
-            None => (unsigned, ""),
+        let (fraction_head, fraction_tail) = parts
+            .fractional
+            .split_at_checked(MAX_FRACTIONAL_DIGITS)
+            .unwrap_or((parts.fractional, ""));
+        let floor_magnitude = scaled_whole
+            .checked_add(parse_scaled_fraction(fraction_head))
+            .ok_or(AmountError::Overflow)?;
+
+        let max_magnitude = if parts.is_negative {
+            i128::MIN.unsigned_abs()
+        } else {
+            i128::MAX.unsigned_abs()
         };
-
-        if whole_str.is_empty() && fractional_str.is_empty() {
-            return Err(AmountError::InvalidSyntax);
-        }
-        if !whole_str.bytes().all(|byte| byte.is_ascii_digit())
-            || !fractional_str.bytes().all(|byte| byte.is_ascii_digit())
+        let has_extra_nonzero = fraction_tail.bytes().any(|byte| byte != b'0');
+        if floor_magnitude > max_magnitude
+            || (floor_magnitude == max_magnitude && has_extra_nonzero)
         {
-            return Err(AmountError::InvalidSyntax);
+            return Err(AmountError::Overflow);
         }
 
-        if is_negative {
+        if parts.is_negative {
             return Err(AmountError::NonPositive);
         }
-        if fractional_str.len() > MAX_FRACTIONAL_DIGITS {
+        if !fraction_tail.is_empty() {
             return Err(AmountError::ExcessPrecision);
         }
 
-        let mut whole: i128 = 0;
-        for byte in whole_str.bytes() {
-            let digit = i128::from(byte - b'0');
-            whole = whole
-                .checked_mul(10)
-                .and_then(|value| value.checked_add(digit))
-                .ok_or(AmountError::Overflow)?;
-        }
-
-        let scaled_whole = whole.checked_mul(SCALE).ok_or(AmountError::Overflow)?;
-
-        let mut fractional: i128 = 0;
-        for byte in fractional_str.bytes() {
-            let digit = i128::from(byte - b'0');
-            fractional = fractional * 10 + digit;
-        }
-        for _ in fractional_str.len()..MAX_FRACTIONAL_DIGITS {
-            fractional *= 10;
-        }
-
-        let units = scaled_whole
-            .checked_add(fractional)
-            .ok_or(AmountError::Overflow)?;
+        let units = i128::try_from(floor_magnitude).map_err(|_| AmountError::Overflow)?;
         Self::from_units(units).ok_or(AmountError::NonPositive)
     }
+}
+
+struct DecimalParts<'a> {
+    is_negative: bool,
+    whole: &'a str,
+    fractional: &'a str,
+}
+
+fn split_decimal_parts(input: &str) -> Result<DecimalParts<'_>, AmountError> {
+    let (is_negative, unsigned) = if let Some(rest) = input.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = input.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, input)
+    };
+
+    let (whole, fractional) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let has_digits = !whole.is_empty() || !fractional.is_empty();
+    let all_ascii_digits = whole.bytes().all(|byte| byte.is_ascii_digit())
+        && fractional.bytes().all(|byte| byte.is_ascii_digit());
+    if !has_digits || !all_ascii_digits {
+        return Err(AmountError::InvalidSyntax);
+    }
+
+    Ok(DecimalParts {
+        is_negative,
+        whole,
+        fractional,
+    })
+}
+
+fn parse_scaled_fraction(fraction_head: &str) -> u128 {
+    let mut units: u128 = 0;
+    for byte in fraction_head.bytes() {
+        units = units * 10 + u128::from(byte - b'0');
+    }
+    for _ in fraction_head.len()..MAX_FRACTIONAL_DIGITS {
+        units *= 10;
+    }
+    units
 }
 
 impl FromStr for PositiveAmount {
@@ -268,19 +292,20 @@ mod tests {
             PositiveAmount::parse("1.50000"),
             Err(AmountError::ExcessPrecision)
         );
-        // Precedence: valid negative syntax classifies as NonPositive before precision/overflow,
-        // and valid positive >4-decimal syntax classifies as ExcessPrecision before overflow.
+        // Exact i128::MIN is still in signed 128-bit range and declines as NonPositive.
+        assert_eq!(
+            PositiveAmount::parse("-17014118346046923173168730371588410.5728"),
+            Err(AmountError::NonPositive)
+        );
+        // Exact i128::MAX with a trailing zero 5th decimal digit is in range -> ExcessPrecision.
+        assert_eq!(
+            PositiveAmount::parse("17014118346046923173168730371588410.57270"),
+            Err(AmountError::ExcessPrecision)
+        );
+        // In-range negative with >4 decimals classifies as NonPositive.
         assert_eq!(
             PositiveAmount::parse("-1.12345"),
             Err(AmountError::NonPositive)
-        );
-        assert_eq!(
-            PositiveAmount::parse("-999999999999999999999999999999999999999"),
-            Err(AmountError::NonPositive)
-        );
-        assert_eq!(
-            PositiveAmount::parse("999999999999999999999999999999999999999.12345"),
-            Err(AmountError::ExcessPrecision)
         );
     }
 
@@ -302,8 +327,35 @@ mod tests {
             PositiveAmount::parse("abc"),
             Err(AmountError::InvalidSyntax)
         );
+        // Exact i128::MAX parses; one unit above overflows.
         assert_eq!(
-            PositiveAmount::parse("999999999999999999999999999999999999999"),
+            PositiveAmount::parse("17014118346046923173168730371588410.5727"),
+            Ok(PositiveAmount::from_units(i128::MAX).expect("i128::MAX is positive"))
+        );
+        assert_eq!(
+            PositiveAmount::parse("17014118346046923173168730371588410.5728"),
+            Err(AmountError::Overflow)
+        );
+        assert_eq!(
+            PositiveAmount::parse("17014118346046923173168730371588410.57271"),
+            Err(AmountError::Overflow)
+        );
+        // One unit below i128::MIN overflows rather than declining as NonPositive.
+        assert_eq!(
+            PositiveAmount::parse("-17014118346046923173168730371588410.5729"),
+            Err(AmountError::Overflow)
+        );
+        assert_eq!(
+            PositiveAmount::parse("-17014118346046923173168730371588410.57281"),
+            Err(AmountError::Overflow)
+        );
+        // Fatal overflow takes precedence over NonPositive and ExcessPrecision.
+        assert_eq!(
+            PositiveAmount::parse("-999999999999999999999999999999999999999"),
+            Err(AmountError::Overflow)
+        );
+        assert_eq!(
+            PositiveAmount::parse("999999999999999999999999999999999999999.12345"),
             Err(AmountError::Overflow)
         );
     }

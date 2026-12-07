@@ -63,7 +63,8 @@ pub struct Account {
 
 | Severity | Triggers | Behavior |
 |---|---|---|
-| **Abort batch** | `csv::Reader` or I/O errors, bad headers, embedded newlines (stray quotes), wrong column counts, invalid `u16`/`u32` IDs, non-numeric amounts, overflow | Nonzero exit, empty `stdout`, error written to `stderr`. |
+| **Abort batch (before reporting)** | `csv::Reader` or input I/O errors, bad headers, embedded newlines (stray quotes), wrong column counts, invalid `u16`/`u32` IDs, non-numeric amounts, overflow | Nonzero exit, empty `stdout`, error chain written to `stderr`. |
+| **Abort batch (writing `stdout`)** | Write or final `flush()` failure on `stdout` | Nonzero exit, error chain on `stderr` (a partial CSV prefix may already have been written). |
 | **Decline row** | Unknown `type`, `<= 0` or `> 4`-decimal amount, missing/unexpected amount, insufficient funds, locked account, unknown/wrong-owner reference, invalid transition, duplicate deposit | Row skipped with no state change; bounded, best-effort diagnostics on `stderr`. |
 
 Diagnostics stop after 100 detailed lines plus one summary line and never print raw CSV input:
