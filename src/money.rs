@@ -102,13 +102,26 @@ impl PositiveAmount {
     /// - [`AmountError::ExcessPrecision`] for in-range positive values with more than four
     ///   fractional digits.
     pub fn parse(input: &str) -> Result<Self, AmountError> {
-        let parts = split_decimal_parts(input)?;
+        let (is_negative, unsigned) = if let Some(rest) = input.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = input.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, input)
+        };
 
-        let whole = if parts.whole.is_empty() {
+        let (whole_str, fractional_str) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let has_digits = !whole_str.is_empty() || !fractional_str.is_empty();
+        let all_ascii_digits = whole_str.bytes().all(|byte| byte.is_ascii_digit())
+            && fractional_str.bytes().all(|byte| byte.is_ascii_digit());
+        if !has_digits || !all_ascii_digits {
+            return Err(AmountError::InvalidSyntax);
+        }
+
+        let whole = if whole_str.is_empty() {
             0_u128
         } else {
-            parts
-                .whole
+            whole_str
                 .parse::<u128>()
                 .map_err(|_| AmountError::Overflow)?
         };
@@ -116,15 +129,14 @@ impl PositiveAmount {
             .checked_mul(SCALE.unsigned_abs())
             .ok_or(AmountError::Overflow)?;
 
-        let (fraction_head, fraction_tail) = parts
-            .fractional
+        let (fraction_head, fraction_tail) = fractional_str
             .split_at_checked(MAX_FRACTIONAL_DIGITS)
-            .unwrap_or((parts.fractional, ""));
+            .unwrap_or((fractional_str, ""));
         let floor_magnitude = scaled_whole
             .checked_add(parse_scaled_fraction(fraction_head))
             .ok_or(AmountError::Overflow)?;
 
-        let max_magnitude = if parts.is_negative {
+        let max_magnitude = if is_negative {
             i128::MIN.unsigned_abs()
         } else {
             i128::MAX.unsigned_abs()
@@ -136,7 +148,7 @@ impl PositiveAmount {
             return Err(AmountError::Overflow);
         }
 
-        if parts.is_negative {
+        if is_negative {
             return Err(AmountError::NonPositive);
         }
         if !fraction_tail.is_empty() {
@@ -146,36 +158,6 @@ impl PositiveAmount {
         let units = i128::try_from(floor_magnitude).map_err(|_| AmountError::Overflow)?;
         Self::from_units(units).ok_or(AmountError::NonPositive)
     }
-}
-
-struct DecimalParts<'a> {
-    is_negative: bool,
-    whole: &'a str,
-    fractional: &'a str,
-}
-
-fn split_decimal_parts(input: &str) -> Result<DecimalParts<'_>, AmountError> {
-    let (is_negative, unsigned) = if let Some(rest) = input.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = input.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, input)
-    };
-
-    let (whole, fractional) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    let has_digits = !whole.is_empty() || !fractional.is_empty();
-    let all_ascii_digits = whole.bytes().all(|byte| byte.is_ascii_digit())
-        && fractional.bytes().all(|byte| byte.is_ascii_digit());
-    if !has_digits || !all_ascii_digits {
-        return Err(AmountError::InvalidSyntax);
-    }
-
-    Ok(DecimalParts {
-        is_negative,
-        whole,
-        fractional,
-    })
 }
 
 fn parse_scaled_fraction(fraction_head: &str) -> u128 {
