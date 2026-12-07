@@ -29,7 +29,7 @@ For batch runs, [`process`](../src/stream.rs) connects [`CommandReader`](../src/
 - **Faster cold builds:** Skipping `serde_derive` avoids proc-macro compilation and keeps `csv` as the only direct runtime dependency.
 - **Validation in one place:** Checking exact headers, 3-column reference rows (only when `amount` is the last column), embedded newlines, and deterministic field error ordering requires working with the raw `StringRecord` anyway.
 - **No per-row record reallocation:** `csv::ReaderBuilder`'s `Trim::All` allocates a new `StringRecord` for every row. Leaving trimming off and calling `str::trim()` on borrowed slices from one reused `StringRecord` avoids that allocation; the buffer only grows when a wider row appears.
-- **BOM and line endings:** `CommandReader` strips a leading UTF-8 BOM across arbitrary chunk boundaries before passing bytes to `csv::Reader` (which handles both LF and CRLF). The decoder tracks a 1-based record counter (`header = 1`, data rows `2, 3, ...`) so error line numbers match across platforms.
+- **BOM and line endings:** `CommandReader` strips a leading UTF-8 BOM across arbitrary chunk boundaries before passing bytes to `csv::Reader` (which handles both LF and CRLF). The decoder tracks a 1-based record counter (`header = 1`, non-empty records `2, 3, ...`; empty lines are skipped by `csv::Reader`) so diagnostics match across platforms.
 
 ## Why synchronous (no `async` runtime)
 

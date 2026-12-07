@@ -5,6 +5,8 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::io;
+use std::io::Chain;
+use std::io::Cursor;
 use std::io::Read;
 use std::io::Write;
 
@@ -201,65 +203,16 @@ impl ColumnMap {
     }
 }
 
-/// Wraps a [`Read`] stream to strip a leading UTF-8 BOM across short reads.
-///
-/// `csv::Reader` only inspects the first read buffer for a BOM, so a stream
-/// delivering 1 or 2 BOM bytes fails header parsing and one delivering exactly
-/// 3 BOM bytes can look like EOF. Buffering up to 3 bytes upfront avoids both.
-struct BomStrippingReader<R> {
-    inner: R,
-    prefix: [u8; 3],
-    prefix_offset: usize,
-    prefix_len: usize,
-    checked_bom: bool,
-}
+type BomSkipped<R> = Chain<Cursor<Vec<u8>>, R>;
 
-impl<R> BomStrippingReader<R> {
-    const fn new(inner: R) -> Self {
-        Self {
-            inner,
-            prefix: [0; 3],
-            prefix_offset: 0,
-            prefix_len: 0,
-            checked_bom: false,
-        }
+/// Strips a leading UTF-8 BOM across arbitrary short reads before CSV parsing.
+fn skip_utf8_bom<R: Read>(mut input: R) -> io::Result<BomSkipped<R>> {
+    let mut prefix = Vec::with_capacity(UTF8_BOM.len());
+    input.by_ref().take(3).read_to_end(&mut prefix)?;
+    if prefix == UTF8_BOM {
+        prefix.clear();
     }
-}
-
-impl<R: Read> Read for BomStrippingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-
-        if !self.checked_bom {
-            while self.prefix_len < UTF8_BOM.len() {
-                let Some(slot) = self.prefix.get_mut(self.prefix_len..) else {
-                    break;
-                };
-                match self.inner.read(slot) {
-                    Ok(0) => break,
-                    Ok(bytes_read) => self.prefix_len += bytes_read,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            self.checked_bom = true;
-            if self.prefix_len == UTF8_BOM.len() && self.prefix == UTF8_BOM {
-                self.prefix_len = 0;
-            }
-        }
-
-        if self.prefix_offset < self.prefix_len
-            && let Some(mut remaining) = self.prefix.get(self.prefix_offset..self.prefix_len)
-        {
-            let copied = remaining.read(buf)?;
-            self.prefix_offset += copied;
-            return Ok(copied);
-        }
-
-        self.inner.read(buf)
-    }
+    Ok(Cursor::new(prefix).chain(input))
 }
 
 /// Streaming CSV-to-[`Command`] decoder using a single reused record buffer.
@@ -268,7 +221,7 @@ impl<R: Read> Read for BomStrippingReader<R> {
 /// `csv::Reader` trimming disabled, and trims borrowed field slices manually
 /// to avoid reallocating a replacement `StringRecord` per row.
 pub struct CommandReader<R> {
-    reader: Reader<BomStrippingReader<R>>,
+    reader: Reader<BomSkipped<R>>,
     columns: Option<ColumnMap>,
     record: StringRecord,
     line: u64,
@@ -284,10 +237,14 @@ impl<R: Read> CommandReader<R> {
     /// [`BatchError::InvalidHeader`] if the header does not contain the exact four
     /// unique columns `type`, `client`, `tx`, and `amount`.
     pub fn try_new(input: R) -> Result<Self, BatchError> {
+        let input = skip_utf8_bom(input).map_err(|source| BatchError::Csv {
+            line: 1,
+            source: csv::Error::from(source),
+        })?;
         let mut reader = ReaderBuilder::new()
             .flexible(true)
             .has_headers(true)
-            .from_reader(BomStrippingReader::new(input));
+            .from_reader(input);
 
         let headers = reader
             .headers()

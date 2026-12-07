@@ -31,7 +31,7 @@ Sample and regression fixtures live in [`fixtures/`](fixtures/) and are tested a
 
 ### Dependencies and streaming
 
-- **Only `csv` at runtime (no `serde`, no `async`):** Using `csv` directly avoids proc-macro compile times, keeps header/width/field checks in one place, and reuses a single `StringRecord` buffer while trimming borrowed field slices.
+- **Only `csv` at runtime (no `serde_derive`, no `async`):** Using `csv` directly avoids proc-macro compile times, keeps header/width/field checks in one place, and reuses a single `StringRecord` buffer while trimming borrowed field slices.
 - **Synchronous core:** Local file I/O does not benefit from an async runtime. `proptest` is only in `[dev-dependencies]` for stateful property and byte-fuzz tests.
 
 ### Type safety
@@ -58,6 +58,13 @@ pub struct Account {
 }
 // available(&self) == self.total.checked_sub(self.held)
 ```
+
+### Correctness and safety
+
+- **Compile-time safety:** `Cargo.toml` sets `unsafe_code = "forbid"` and denies Clippy `unwrap_used`, `expect_used`, `indexing_slicing`, and `panic` in production code (`clippy.toml` keeps `unwrap_used` denied in tests too).
+- **Stateful property oracle:** `proptest` runs random multi-step deposit/withdrawal/dispute/resolve/chargeback sessions against an independent reference model, checking balances, lock state, and the rule that declines never mutate ledger state ([`src/ledger.rs`](src/ledger.rs)).
+- **CSV byte fuzzing:** `proptest` feeds arbitrary and mutated byte streams into `process` to verify zero panics, bounded `stderr` output, and empty `stdout` on pre-report failures ([`src/stream.rs`](src/stream.rs)).
+- **Targeted unit & CLI tests:** Exhaustive 9-case deposit state-machine test, `i128::MIN`/`i128::MAX` and `u16`/`u32` boundary tests, split UTF-8 BOM and injected read/write/flush/`stderr` I/O failure tests, plus end-to-end binary tests against [`fixtures/`](fixtures/) ([`tests/cli.rs`](tests/cli.rs)).
 
 ### Error handling
 

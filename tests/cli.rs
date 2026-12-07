@@ -55,9 +55,9 @@ fn sample_fixture_matches_expected_output() {
         String::from_utf8(output.stdout).expect("CLI stdout is valid UTF-8"),
         expected
     );
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("insufficient available funds"),
-        "expected declined withdrawal diagnostic on stderr"
+    assert_eq!(
+        String::from_utf8(output.stderr).expect("CLI stderr is valid UTF-8"),
+        "line 6: client 2, tx 5: insufficient available funds\n"
     );
 }
 
@@ -182,6 +182,18 @@ fn unreadable_rows_and_stray_quotes_fail_with_empty_stdout() {
         (
             "missing amount cell on deposit without comma",
             "type,client,tx,amount\ndeposit,1,5\n",
+        ),
+        (
+            "non-numeric amount",
+            "type,client,tx,amount\ndeposit,1,1,abc\n",
+        ),
+        (
+            "amount overflowing i128",
+            "type,client,tx,amount\ndeposit,1,1,999999999999999999999999999999999999999\n",
+        ),
+        (
+            "extra fifth column",
+            "type,client,tx,amount\ndeposit,1,1,1.0,extra\n",
         ),
     ];
 
