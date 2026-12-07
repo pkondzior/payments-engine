@@ -1,0 +1,30 @@
+[package]
+name = "payments-engine"
+version = "1.0.0"
+edition = "2024"
+description = "Single-pass streaming CSV payments ledger engine"
+
+[dependencies]
+csv = "1.4"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+# The CLI is normally run with `cargo run -- <file.csv>`, which uses the dev
+# profile. Optimize dev while keeping integer overflow checks enabled.
+[profile.dev]
+opt-level = 3
+overflow-checks = true
+
+# Keep integer overflow checks enabled in release builds too.
+[profile.release]
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
